@@ -274,40 +274,75 @@ async function loadHenry(x,revision=contextRevision){
  }catch{if(still())el.textContent='Common commentary could not load.'}
 }
 const SDA_RANGES=[[1,1,5],[2,6,12],[3,13,22],[4,23,39],[5,40,43],[6,44,49],[7,50,66]],SDA_NAMES={9:'1-Samuel',10:'2-Samuel',11:'1-Kings',12:'2-Kings',13:'1-Chronicles',14:'2-Chronicles',22:'The Song of Solomon',25:'Lamentations of Jeremiah',50:'Phillippians'};
-function sdaFileInfo(id){const r=SDA_RANGES.find(([,a,b])=>id>=a&&id<=b),book=bookById(id);if(!r||!book||id===63||id===64)return null;return{volume:r[0],file:`SdaBc-${r[0]} (${String(id).padStart(2,'0')}) ${SDA_NAMES[id]||book.name}`}}
-function normalizeSdaText(t){return String(t||'').replace(/\r/g,'').replace(/[ \t]+/g,' ').replace(/\n{3,}/g,'\n\n').trim()}
-function extractSdaVerse(text,x){const t=normalizeSdaText(text);let start=0;for(const p of [new RegExp(`\\bCHAPTER\\s+${x.chapter}\\b`,'i'),new RegExp(`\\bChapter\\s+${x.chapter}\\b`,'i'),new RegExp(`\\n${x.chapter}\\s*\\n`)]){const m=t.match(p);if(m){start=m.index;break}}const rest=t.slice(start),nm=rest.match(new RegExp(`\\bCHAPTER\\s+${x.chapter+1}\\b`,'i')),chapterText=nm?rest.slice(0,nm.index):rest.slice(0,90000);let vm=null;for(const p of [new RegExp(`(?:^|\\n)\\s*${x.verse}\\.\\s+`,'m'),new RegExp(`(?:^|\\n)\\s*${x.verse}\\s*[-–—]\\s*`,'m'),new RegExp(`\\bVerse\\s+${x.verse}\\b`,'i'),new RegExp(`\\bVs?\\.\\s*${x.verse}\\b`,'i')]){vm=chapterText.match(p);if(vm)break}if(!vm)return'';const after=chapterText.slice(vm.index),next=after.slice(vm[0].length).match(/\n\s*\d{1,2}\.\s+/),block=next?after.slice(0,vm[0].length+next.index):after.slice(0,2200);return block.replace(/\n+/g,' ').replace(/\s+/g,' ').trim().slice(0,2200)}
+function sdaFileInfo(id){const r=SDA_RANGES.find(([,a,b])=>id>=a&&id<=b),book=bookById(id);if(!r||!book)return null;return{volume:r[0],id:Number(id),file:'SdaBc-'+r[0]+' ('+String(id).padStart(2,'0')+') '+(SDA_NAMES[id]||book.name)}}
+function extractSdaVerse(text,x){
+ const t=String(text||'').replace(/\r\n?/g,'\n').replace(/\u00a0/g,' ').replace(/\f/g,'\n');
+ const headers=[...t.matchAll(/^[ \t]*(?:CHAPTER|CHAP\.?)[ \t]*(?:\n[ \t]*)?(\d{1,3})[ \t]*[.:]?[ \t]*$/gim)];
+ const matching=headers.filter(h=>Number(h[1])===Number(x.chapter));
+ const notes=[];
+ for(const h of matching){
+  const next=headers.find(n=>n.index>h.index);
+  const body=t.slice(h.index+h[0].length,next?next.index:t.length);
+  const markers=[...body.matchAll(/^[ \t]*(?:(?:Verses?|Vss?\.?)[ \t]+)?(\d{1,3})(?:[ \t]*[-–—−][ \t]*(\d{1,3}))?[ \t]*(?:[.:)]|[-–—](?=[ \t]))[ \t]+(?=\S)/gim)];
+  if(!markers.length)continue;
+  const ranges=markers.map((m,i)=>({a:Number(m[1]),b:Number(m[2]||m[1]),text:body.slice(m.index,markers[i+1]?.index??body.length).trim()})).filter(m=>m.a>0&&m.b>=m.a&&m.b<=176);
+  const found=ranges.filter(m=>m.a<=x.verse&&m.b>=x.verse).map(m=>m.text.replace(/\s+/g,' ').trim()).filter(Boolean);
+  if(found.length)notes.push({count:ranges.length,note:[...new Set(found)].join('\n\n')});
+ }
+ return notes.sort((a,b)=>b.count-a.count)[0]?.note.slice(0,6000)||'';
+}
 const sdaBookSources=new Map();
+let sdaArchiveIndex;
+const SDA_ARCHIVE='https://archive.org/download/SdaBibleCommentary1980/';
+async function sdaFetch(url,kind='text'){
+ const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),9000);
+ try{const r=await fetch(url,{cache:'default',signal:controller.signal});if(!r.ok)return null;return kind==='json'?await r.json():await r.text()}catch{return null}finally{clearTimeout(timer)}
+}
+async function getSdaArchiveIndex(){
+ if(!sdaArchiveIndex)sdaArchiveIndex=sdaFetch('https://archive.org/metadata/SdaBibleCommentary1980','json').then(data=>{if(!Array.isArray(data?.files)){sdaArchiveIndex=null;return []}return data.files.map(f=>f.name).filter(n=>typeof n==='string'&&/\.txt$/i.test(n))});
+ return sdaArchiveIndex;
+}
 async function getSdaSourceText(info){
  if(!sdaBookSources.has(info.file)){
   const pending=(async()=>{
-   const base='https://archive.org/download/SdaBibleCommentary1980/';
-   for(const suffix of ['_djvu.txt','.txt']){
-    const r=await fetch(base+encodeURIComponent(info.file+suffix),{cache:'force-cache'}).catch(()=>null);
-    if(r?.ok)return r.text();
-   }
+   const path=n=>SDA_ARCHIVE+n.split('/').map(encodeURIComponent).join('/');
+   const known=[info.file+'_djvu.txt',info.file+'.txt'];
+   const valid=t=>typeof t==='string'&&t.length>500&&!/^\s*<(?:!doctype|html)/i.test(t);
+   const direct=await Promise.all(known.map(n=>sdaFetch(path(n))));
+   const hit=direct.find(valid);if(hit)return hit;
+   const names=await getSdaArchiveIndex();
+   const bookPattern=new RegExp('SdaBc[- _]*'+info.volume+'\\s*\\(0?'+info.id+'\\)','i');
+   const candidates=names.filter(n=>bookPattern.test(n)&&!known.includes(n)).sort((a,b)=>Number(b.endsWith('_djvu.txt'))-Number(a.endsWith('_djvu.txt')));
+   for(const n of candidates.slice(0,4)){const t=await sdaFetch(path(n));if(valid(t))return t}
    throw new Error('SDA source unavailable');
   })().catch(e=>{sdaBookSources.delete(info.file);throw e});
   sdaBookSources.set(info.file,pending);
  }
  return sdaBookSources.get(info.file);
 }
+function appendSdaReadingLink(el,x){
+ const book=bookById(x.book);if(!book)return;
+ const a=document.createElement('a');a.textContent='Read SDA commentary for '+book.name+' '+x.chapter+' online';
+ a.href=Number(x.book)===43?'https://bible-strong.app/commentary/en/sdabc/john/'+x.chapter:'https://www.google.com/search?q='+encodeURIComponent('site:bible-strong.app/commentary/en/sdabc/ '+book.name+' '+x.chapter+' Seventh-day Adventist Bible Commentary');
+ a.target='_blank';a.rel='noopener noreferrer';a.style.display='block';a.style.marginTop='10px';el.appendChild(a);
+}
 async function loadSda(x,revision=contextRevision){
  const el=$('sdaCommentary'),title=$('sdaCommentaryTitle');if(!el)return;
  const still=()=>contextIsCurrent(x,revision,el,'sdaCommentary');
  const info=sdaFileInfo(x.book);
- if(!info){if(still())el.textContent='SDA Bible Commentary source is not connected for this book yet.';return}
- const ck='vs421_sda_'+x.book+'_'+x.chapter+'_'+x.verse,saved=SAFE_STORAGE.getItem(ck);
- if(saved){if(still()){title.textContent='SDA Commentary · vol. '+info.volume+' · '+refOf(x);el.textContent=saved}return}
+ const message=s=>{if(still()){el.textContent=s;appendSdaReadingLink(el,x)}};
+ if(!info){message('SDA commentary source is not connected for this book.');return}
+ const ck='vs467_sda_'+x.book+'_'+x.chapter+'_'+x.verse,saved=SAFE_STORAGE.getItem(ck);
+ if(saved){if(still()){title.textContent='SDA Commentary · vol. '+info.volume+' · '+refOf(x);el.textContent=saved;appendSdaReadingLink(el,x)}return}
  try{
   const tx=await getSdaSourceText(info);if(!still())return;
   const note=extractSdaVerse(tx,x);
   if(note){
    SAFE_STORAGE.setItem(ck,note);
    title.textContent='SDA Commentary · vol. '+info.volume+' · '+refOf(x);
-   el.textContent=note;
-  }else el.textContent='No direct SDA Bible Commentary note was found for this verse.';
- }catch{if(still())el.textContent='SDA commentary source could not load.'}
+   el.textContent=note;appendSdaReadingLink(el,x);
+  }else message('No matching SDA note could be extracted for this verse. The chapter commentary may still contain relevant notes.');
+ }catch{message('SDA commentary source could not load. Read the chapter online instead.')}
 }
 const AI_WORKER='https://verse-study.jkharris27.workers.dev';
 async function loadAI(x,revision=contextRevision){
@@ -879,6 +914,6 @@ async function next(){const n=await verseCount(current.book,current.chapter).cat
 $('prev').onclick=previous;$('next').onclick=next;
 let sx=0,sy=0,st=0,overlaySwipe=false;document.addEventListener('touchstart',e=>{if(e.touches.length!==1)return;sx=e.touches[0].clientX;sy=e.touches[0].clientY;st=Date.now();overlaySwipe=!!e.target.closest('.overlay.show,.shareoverlay.show,.searchoverlay.show')},{passive:true});document.addEventListener('touchend',e=>{if(!st||e.changedTouches.length!==1)return;const dx=e.changedTouches[0].clientX-sx,dy=e.changedTouches[0].clientY-sy,dt=Date.now()-st;st=0;if(dt>900||Math.abs(dx)<65||Math.abs(dx)<Math.abs(dy)*1.25)return;if(overlaySwipe){if(dx>0)exitOverlay();return}if(e.target.closest('input,select,textarea,.commentary-body'))return;const verseScroller=e.target.closest('.translation-scroll');if(verseScroller&&activeTopicSection&&activeTopicSection.book===current.book&&activeTopicSection.chapter===current.chapter){if(dx<0&&activeTopicSection.nextStart)return goTo({...current,verse:activeTopicSection.nextStart});if(dx>0&&activeTopicSection.prevStart)return goTo({...current,verse:activeTopicSection.prevStart})}if(dx<0)next();else previous()},{passive:true});
 window.VS_STUDIES?.connect({bookByName:n=>BOOKS.find(b=>b.name.toLowerCase()===String(n).trim().toLowerCase()),isValidLocation:validLocation,refOf,loadStudies,saveStudies,loadStudyNotes,saveStudyNotes,loadBookmarks,saveBookmarks,updateBookmarkUI,goTo,render,current:()=>current,bookById,infoShow,infoClose,getChapter,chapterRows,cleanBibleText,settings:()=>settings});
-async function init(){syncSettingsUI();await refreshTcwStatus();render();if('serviceWorker'in navigator&&location.protocol==='https:'){try{const r=await navigator.serviceWorker.register('./sw.js?v=466');r.update()}catch{}}}
+async function init(){syncSettingsUI();await refreshTcwStatus();render();if('serviceWorker'in navigator&&location.protocol==='https:'){try{const r=await navigator.serviceWorker.register('./sw.js?v=467');r.update()}catch{}}}
 init();
 })();
