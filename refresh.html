@@ -1,0 +1,14 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Verse Study — Refresh app</title><style>body{background:#141414;color:#eee;font:17px system-ui;max-width:32rem;margin:3rem auto;padding:0 1.25rem}button,a{font:inherit}button{padding:14px 20px;border:0;border-radius:10px;background:#e8e4da;color:#181818}a{color:#abd5ff}p{line-height:1.5}</style><h1>Refresh Verse Study</h1><p>This refreshes the app files only. Your bookmarks, studies, settings and Clear Word index are not deleted.</p><button id="refresh">Refresh app files</button><p id="status" role="status"></p><p><a href="./?fresh=467">Return to Verse Study</a></p><script>
+document.getElementById('refresh').onclick=async function(){
+ const status=document.getElementById('status');this.disabled=true;
+ try{
+  if('serviceWorker' in navigator){
+   const scope=new URL('./',location.href).href;
+   for(const registration of await navigator.serviceWorker.getRegistrations())if(registration.scope===scope)await registration.unregister();
+  }
+  if('caches' in window)for(const key of await caches.keys())if(key.startsWith('verse-study-'))await caches.delete(key);
+  status.textContent='App cache refreshed. Opening Verse Study…';
+  location.replace(new URL('./index.html?refresh='+Date.now(),location.href).href);
+ }catch(e){status.textContent='Refresh could not finish. Your saved data was not changed. '+e.message;this.disabled=false}
+};
+</script></html>
